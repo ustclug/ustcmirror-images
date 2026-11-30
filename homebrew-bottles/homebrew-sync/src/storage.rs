@@ -100,19 +100,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn link(&self, cache: &Path, relative: &str) -> Result<()> {
+    pub fn link(&self, cache: &Path, relative: &str) -> Result<bool> {
         let path = self.path(relative);
         let a = fs::metadata(cache)?;
         if fs::symlink_metadata(&path)
             .is_ok_and(|b| b.is_file() && a.dev() == b.dev() && a.ino() == b.ino())
         {
-            return Ok(());
+            return Ok(false);
         }
         let tmp = self.temporary()?.into_temp_path();
         fs::remove_file(&tmp)?;
         fs::hard_link(cache, &tmp)?;
         fs::rename(&tmp, &path)?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn clean(&self, keep: &BTreeSet<String>) -> Result<usize> {

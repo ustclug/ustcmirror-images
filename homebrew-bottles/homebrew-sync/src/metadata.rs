@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const API_BASE: &str = "https://formulae.brew.sh/api/";
@@ -24,8 +25,20 @@ pub struct Blob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub url: Url,
-    pub path: String,
+    pub image: String,
+    pub tag: String,
+    pub index_digest: Option<String>,
     pub digests: BTreeSet<String>,
+}
+
+impl Manifest {
+    pub fn path(&self, reference: &str) -> String {
+        format!(
+            "api/manifests/{}_{}.json",
+            self.image.replace('/', "@"),
+            reference
+        )
+    }
 }
 
 #[derive(Default)]
@@ -114,12 +127,14 @@ impl Plan {
             &package_version,
             rebuild,
             field(stable, "root_url")?,
+            stable["manifest_sha256"].as_str().map(digest).transpose()?,
             expected,
         )?;
-        if let Some(old) = self.manifests.get(&manifest.path) {
-            ensure!(old == &manifest, "conflicting manifest {}", manifest.path);
+        let path = manifest.path(&manifest.tag);
+        if let Some(old) = self.manifests.get(&path) {
+            ensure!(old == &manifest, "conflicting manifest {path}");
         } else {
-            self.manifests.insert(manifest.path.clone(), manifest);
+            self.manifests.insert(path, manifest);
         }
         Ok(())
     }
@@ -159,6 +174,7 @@ fn make_manifest(
     version: &str,
     rebuild: u64,
     root: &str,
+    index_digest: Option<String>,
     digests: BTreeSet<String>,
 ) -> Result<Manifest> {
     // Homebrew maps @ to a path separator and + to x in OCI image names.
@@ -194,7 +210,9 @@ fn make_manifest(
     }
     Ok(Manifest {
         url,
-        path: format!("api/manifests/{}_{}.json", image.replace('/', "@"), tag),
+        image,
+        tag,
+        index_digest,
         digests,
     })
 }
@@ -242,19 +260,54 @@ fn url(s: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn manifest_covers(bytes: &[u8], expected: &BTreeSet<String>) -> Result<bool> {
-    let v: Value = serde_json::from_slice(bytes)?;
+pub struct ManifestIndex {
+    pub bytes: Vec<u8>,
+    pub digest: String,
+    pub children: BTreeMap<String, Option<u64>>,
+}
+
+pub fn verify_index(bytes: Vec<u8>, manifest: &Manifest) -> Result<ManifestIndex> {
+    let index_digest = format!("{:x}", Sha256::digest(&bytes));
+    if let Some(expected) = &manifest.index_digest {
+        ensure!(
+            &index_digest == expected,
+            "index SHA256 mismatch for {}",
+            manifest.url
+        );
+    }
+    parse_index(bytes, index_digest, &manifest.digests)
+}
+
+pub fn parse_index(
+    bytes: Vec<u8>,
+    index_digest: String,
+    expected_bottles: &BTreeSet<String>,
+) -> Result<ManifestIndex> {
+    let v: Value = serde_json::from_slice(&bytes)?;
     ensure!(v["schemaVersion"] == 2, "unsupported manifest schema");
     let entries = v["manifests"]
         .as_array()
         .context("missing manifests array")?;
     let mut actual = BTreeSet::new();
+    let mut children = BTreeMap::new();
     for entry in entries {
         if let Some(s) = entry["annotations"]["sh.brew.bottle.digest"].as_str() {
             actual.insert(digest(s)?);
+            let reference = field(entry, "digest")?
+                .strip_prefix("sha256:")
+                .context("expected a sha256 manifest descriptor")?;
+            children.insert(digest(reference)?, entry["size"].as_u64());
         }
     }
-    Ok(expected.is_subset(&actual))
+    ensure!(
+        expected_bottles.is_subset(&actual),
+        "index does not cover expected bottle digests"
+    );
+    Ok(ManifestIndex {
+        bytes,
+        digest: index_digest,
+        children,
+    })
 }
 
 pub fn validate_api(name: &str, bytes: &[u8]) -> Result<()> {
@@ -273,4 +326,46 @@ pub fn validate_api(name: &str, bytes: &[u8]) -> Result<()> {
         bail!("unexpected API file {name}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn platforms_sharing_a_bottle_can_have_distinct_or_updated_manifests() {
+        let bottle = "a".repeat(64);
+        let first = "b".repeat(64);
+        let second = "c".repeat(64);
+        let descriptor = |hash: &str, size: u64| {
+            json!({
+                "digest": format!("sha256:{hash}"),
+                "size": size,
+                "annotations": {"sh.brew.bottle.digest": bottle}
+            })
+        };
+        let mut index = json!({
+            "schemaVersion": 2,
+            "manifests": [descriptor(&first, 3000), descriptor(&second, 3100)]
+        });
+        let bytes = serde_json::to_vec(&index).unwrap();
+        let manifest = make_manifest(
+            "pipx",
+            "1.19.2",
+            0,
+            "https://ghcr.io/v2/homebrew/core",
+            Some(format!("{:x}", Sha256::digest(&bytes))),
+            BTreeSet::from([bottle.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_index(bytes, &manifest).unwrap().children,
+            BTreeMap::from([(first, Some(3000)), (second, Some(3100))])
+        );
+
+        // A cached tag can still cover every bottle after its index has changed.
+        index["manifests"].as_array_mut().unwrap().pop();
+        assert!(verify_index(serde_json::to_vec(&index).unwrap(), &manifest).is_err());
+    }
 }

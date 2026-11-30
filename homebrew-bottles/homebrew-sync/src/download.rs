@@ -51,7 +51,10 @@ impl Downloader {
             }
             let mut request = if api { &self.api } else { &self.bottles }.get(url.clone());
             if !api {
-                request = request.header(header::ACCEPT, "application/vnd.oci.image.index.v1+json");
+                request = request.header(
+                    header::ACCEPT,
+                    "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
+                );
                 if url.host_str() == Some("ghcr.io") {
                     request = request.header(header::AUTHORIZATION, "Bearer QQ==");
                 }
